@@ -1,0 +1,17 @@
+.*
+!.gitignore
+!.gitattributes
+!.github
+!.golangci.yaml
+!.goreleaser.yaml
+
+# Build output
+/dist/
+
+# Coverage
+*.out
+coverage.html
+
+# Go workspace
+go.work
+go.work.sum
