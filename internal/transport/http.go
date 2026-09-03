@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 
 	"github.com/mikluko/mcp-proxy/pkg/jsonrpc"
@@ -20,6 +22,28 @@ type HTTPTransport struct {
 	receive  chan *jsonrpc.Message
 	done     chan struct{}
 	closeOnce sync.Once
+
+	// Streamable HTTP session, assigned by the server via Mcp-Session-Id.
+	sessionMu sync.RWMutex
+	sessionID string
+}
+
+func (t *HTTPTransport) getSessionID() string {
+	t.sessionMu.RLock()
+	defer t.sessionMu.RUnlock()
+	return t.sessionID
+}
+
+func (t *HTTPTransport) setSessionID(id string) {
+	if id == "" {
+		return
+	}
+	t.sessionMu.Lock()
+	defer t.sessionMu.Unlock()
+	if t.sessionID != id {
+		t.sessionID = id
+		slog.Debug("HTTP captured session id", "session", id)
+	}
 }
 
 // NewHTTPTransport creates a new HTTP transport.
@@ -37,9 +61,14 @@ func NewHTTPTransport(cfg *Config) *HTTPTransport {
 func (t *HTTPTransport) Start(ctx context.Context) error {
 	slog.Debug("HTTP transport starting", "url", t.config.ServerURL)
 
-	// Make a test request to verify connectivity and auth status.
-	// We send an empty POST to check if the server responds.
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.config.ServerURL, nil)
+	// Probe with a well-formed initialize request. An empty body makes servers
+	// that answer malformed input with 200 + a JSON-RPC parse error look
+	// unauthenticated-friendly, so the 401 that drives the OAuth flow is never
+	// observed. A valid request forces the server to apply its real auth policy.
+	probe := []byte(`{"jsonrpc":"2.0","id":"probe","method":"initialize",` +
+		`"params":{"protocolVersion":"2025-06-18","capabilities":{},` +
+		`"clientInfo":{"name":"mcp-proxy","version":"probe"}}}`)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.config.ServerURL, bytes.NewReader(probe))
 	if err != nil {
 		slog.Debug("HTTP failed to create request", "error", err)
 		return fmt.Errorf("failed to create request: %w", err)
@@ -118,6 +147,11 @@ func (t *HTTPTransport) Send(ctx context.Context, msg *jsonrpc.Message) error {
 		req.Header.Set(k, v)
 	}
 
+	// Echo the session assigned by the server on the initialize response.
+	if sid := t.getSessionID(); sid != "" {
+		req.Header.Set("Mcp-Session-Id", sid)
+	}
+
 	// Add authorization header if auth provider is available
 	if t.config.AuthProvider != nil {
 		token, err := t.config.AuthProvider.GetAccessToken(ctx)
@@ -136,6 +170,9 @@ func (t *HTTPTransport) Send(ctx context.Context, msg *jsonrpc.Message) error {
 	defer resp.Body.Close()
 
 	slog.Debug("HTTP POST response", "status", resp.StatusCode)
+
+	// Capture the session the server assigns on initialize.
+	t.setSessionID(resp.Header.Get("Mcp-Session-Id"))
 
 	if resp.StatusCode == http.StatusUnauthorized {
 		slog.Warn("HTTP POST unauthorized")
@@ -156,6 +193,19 @@ func (t *HTTPTransport) Send(ctx context.Context, msg *jsonrpc.Message) error {
 		body, _ := io.ReadAll(resp.Body)
 		slog.Error("HTTP POST unexpected status", "status", resp.StatusCode, "body", string(body))
 		return fmt.Errorf("unexpected status %d: %s", resp.StatusCode, string(body))
+	}
+
+	// Notifications and responses carrying no payload come back as 202 Accepted
+	// with an empty body; there is nothing to decode.
+	if resp.StatusCode == http.StatusAccepted || resp.ContentLength == 0 {
+		slog.Debug("HTTP POST accepted with no body", "status", resp.StatusCode)
+		return nil
+	}
+
+	// Streamable HTTP lets the server answer a POST with either application/json
+	// or text/event-stream. Decode according to what it actually sent.
+	if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+		return t.dispatchSSE(ctx, resp.Body)
 	}
 
 	// Parse response
@@ -180,6 +230,51 @@ func (t *HTTPTransport) Send(ctx context.Context, msg *jsonrpc.Message) error {
 	}
 
 	return nil
+}
+
+// dispatchSSE reads SSE frames from a response body and delivers every
+// JSON-RPC message it finds to the receive channel.
+func (t *HTTPTransport) dispatchSSE(ctx context.Context, body io.Reader) error {
+	sc := bufio.NewScanner(body)
+	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+	var data strings.Builder
+
+	flush := func() error {
+		if data.Len() == 0 {
+			return nil
+		}
+		payload := data.String()
+		data.Reset()
+		var msg jsonrpc.Message
+		if err := json.Unmarshal([]byte(payload), &msg); err != nil {
+			slog.Error("SSE failed to decode frame", "error", err)
+			return fmt.Errorf("failed to decode SSE frame: %w", err)
+		}
+		select {
+		case t.receive <- &msg:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-t.done:
+			return ErrClosed
+		}
+	}
+
+	for sc.Scan() {
+		line := sc.Text()
+		switch {
+		case line == "":
+			if err := flush(); err != nil {
+				return err
+			}
+		case strings.HasPrefix(line, "data:"):
+			data.WriteString(strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return fmt.Errorf("SSE read error: %w", err)
+	}
+	return flush()
 }
 
 // Receive returns the channel for incoming messages.

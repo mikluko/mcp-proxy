@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -201,5 +202,134 @@ func TestHTTPTransport_CustomHeaders(t *testing.T) {
 	}
 	if receivedHeaders.Get("X-Another") != "another-value" {
 		t.Error("Another header not received")
+	}
+}
+
+func TestHTTPTransport_Send_SSEResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprint(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n\n")
+	}))
+	defer server.Close()
+
+	transport := NewHTTPTransport(&Config{ServerURL: server.URL})
+	defer transport.Close()
+
+	ctx := context.Background()
+	msg, _ := jsonrpc.NewRequest(1, "test", nil)
+
+	if err := transport.Send(ctx, msg); err != nil {
+		t.Fatalf("Send() error = %v", err)
+	}
+
+	select {
+	case got := <-transport.Receive():
+		if idToString(got.ID) != "1" {
+			t.Errorf("received ID = %v, want 1", got.ID)
+		}
+	default:
+		t.Error("no message delivered from SSE response")
+	}
+}
+
+func TestHTTPTransport_Send_SSEMultipleFrames(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprint(w, "data: {\"jsonrpc\":\"2.0\",\"id\":1}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":2}\n\n")
+	}))
+	defer server.Close()
+
+	transport := NewHTTPTransport(&Config{ServerURL: server.URL})
+	defer transport.Close()
+
+	ctx := context.Background()
+	msg, _ := jsonrpc.NewRequest(1, "test", nil)
+
+	if err := transport.Send(ctx, msg); err != nil {
+		t.Fatalf("Send() error = %v", err)
+	}
+
+	for _, want := range []string{"1", "2"} {
+		select {
+		case got := <-transport.Receive():
+			if idToString(got.ID) != want {
+				t.Errorf("received ID = %v, want %v", got.ID, want)
+			}
+		default:
+			t.Fatalf("missing message with ID %v", want)
+		}
+	}
+}
+
+func TestHTTPTransport_Send_AcceptedNoBody(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+
+	transport := NewHTTPTransport(&Config{ServerURL: server.URL})
+	defer transport.Close()
+
+	ctx := context.Background()
+	msg := &jsonrpc.Message{JSONRPC: "2.0", Method: "notifications/initialized"}
+
+	if err := transport.Send(ctx, msg); err != nil {
+		t.Errorf("Send() error = %v, want nil for 202 with empty body", err)
+	}
+}
+
+func TestHTTPTransport_SessionID(t *testing.T) {
+	var seen []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.Header.Get("Mcp-Session-Id"))
+		w.Header().Set("Mcp-Session-Id", "session-abc")
+		resp := jsonrpc.Message{JSONRPC: "2.0", ID: 1}
+		json.NewEncoder(w).Encode(resp)
+	}))
+	defer server.Close()
+
+	transport := NewHTTPTransport(&Config{ServerURL: server.URL})
+	defer transport.Close()
+
+	ctx := context.Background()
+	msg, _ := jsonrpc.NewRequest(1, "initialize", nil)
+	transport.Send(ctx, msg)
+	<-transport.Receive()
+	transport.Send(ctx, msg)
+
+	if len(seen) != 2 {
+		t.Fatalf("got %d requests, want 2", len(seen))
+	}
+	if seen[0] != "" {
+		t.Errorf("first request sent session %q, want none", seen[0])
+	}
+	if seen[1] != "session-abc" {
+		t.Errorf("second request sent session %q, want session-abc", seen[1])
+	}
+}
+
+func TestHTTPTransport_Start_ProbeIsValidInitialize(t *testing.T) {
+	var body []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	transport := NewHTTPTransport(&Config{ServerURL: server.URL})
+	defer transport.Close()
+
+	if err := transport.Start(context.Background()); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+
+	var probe jsonrpc.Message
+	if err := json.Unmarshal(body, &probe); err != nil {
+		t.Fatalf("probe body is not valid JSON-RPC: %v (body=%q)", err, body)
+	}
+	if probe.Method != "initialize" {
+		t.Errorf("probe method = %q, want initialize", probe.Method)
 	}
 }
